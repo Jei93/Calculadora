@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Notación científica → número completo (sin dependencias)</title>
+<style>
+  :root{--bg:#0b1220;--card:#0f1724;--muted:#9ca3af;--accent:#2563eb;--danger:#ef4444}
+  body{background:linear-gradient(180deg,var(--bg),#071024);color:#e6eef8;font-family:Inter,ui-sans-serif,system-ui,Arial;padding:24px}
+  .wrap{max-width:980px;margin:0 auto}
+  h1{margin:0 0 8px;font-size:20px}
+  p.lead{color:var(--muted);margin:6px 0 18px}
+  textarea,input{width:100%;box-sizing:border-box;background:#071226;border:1px solid #163044;color:#e6eef8;padding:10px;border-radius:6px;font-family:monospace}
+  .row{display:flex;gap:8px;margin-top:8px}
+  button{background:var(--accent);color:white;border:0;padding:8px 12px;border-radius:8px;cursor:pointer}
+  button.secondary{background:#334155}
+  button.warn{background:var(--danger)}
+  .result-wrap{margin-top:12px}
+  .meta{color:var(--muted);font-size:13px;margin-top:6px}
+  .warning{color:var(--danger);font-weight:600;margin-top:10px}
+  small{color:var(--muted)}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Convertidor: notación científica → número completo</h1>
+    <p class="lead">Introduce un número en notación científica (ej: <code>2e10</code>, <code>-1.23E-5</code>, <code>1e100000</code>) y obtén su representación completa. Lee la nota sobre límites abajo.</p>
+
+    <label><small>Introduce el número (una sola entrada):</small></label>
+    <input id="input" placeholder="Ejemplo: 2e10 ó -1.23e5" />
+
+    <div class="row">
+      <button id="convertBtn">Convertir</button>
+      <button class="secondary" id="previewBtn">Convertir y mostrar (preview)</button>
+      <button class="secondary" id="downloadBtn">Convertir y descargar .txt</button>
+      <button class="secondary" id="copyBtn">Copiar resultado (si cabe)</button>
+      <button class="warn" id="clearBtn">Limpiar</button>
+    </div>
+
+    <div class="result-wrap">
+      <h3>Resultado</h3>
+      <textarea id="output" rows="10" readonly placeholder="Aquí aparecerá el resultado si es lo bastante pequeño para mostrarlo..."></textarea>
+      <div class="meta" id="meta"></div>
+      <div class="warning" id="warning" style="display:none"></div>
+    </div>
+
+    <p style="margin-top:14px"><small>
+      <strong>Limitaciones prácticas:</strong> un número con decenas o cientos de millones de dígitos puede tardar o fallar en algunos navegadores. Este conversor usa operaciones con cadenas y, si está disponible, la <em>File System Access API</em> para escribir archivos grandes sin mantener todo en memoria. Si tu resultado excede 50 millones de caracteres, la página se negará a generarlo por seguridad/uso de recursos.
+    </small></p>
+  </div>
+
+<script>
+/* ==========================
+   Configurables
+   ========================== */
+const PREVIEW_LIMIT = 2_000_000;   // <= 2M characters: mostramos en textarea
+const STREAM_LIMIT  = 50_000_000;  // <= 50M characters: intentamos stream a fichero (si browser soporta)
+const ZERO_CHUNK = "0".repeat(1_000_000); // 1M zeros por escritura al disco (chunk)
+
+/* ==========================
+   Utilidades para enteros grandes (como strings)
+   - sólo usamos operaciones sencillas:
+     - restar small int from big-int-string
+     - compare big-int-strings
+   ========================== */
+
+function trimLeadingZeros(s){
+  let i=0;
+  while(i<s.length && s[i]==='0') i++;
+  return i===s.length ? "0" : s.slice(i);
+}
+
+function bigIntStrCompare(a, b){
+  a = a.replace(/^0+/, '') || "0";
+  b = b.replace(/^0+/, '') || "0";
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+// a - b where b is non-negative integer (small, JS number). returns string
+function bigIntStrSubtractSmall(aStr, bNum){
+  if (bNum === 0) return trimLeadingZeros(aStr);
+  let a = aStr.split('').map(ch=>+ch);
+  let i = a.length - 1;
+  let carry = bNum;
+  while(i >= 0 && carry > 0){
+    const sub = (a[i]||0) - (carry % 10);
+    if (sub < 0){
+      a[i] = sub + 10;
+      carry = Math.floor(carry/10) + 1;
+    } else {
+      a[i] = sub;
+      carry = Math.floor(carry/10);
+    }
+    i--;
+  }
+  // if carry still > 0, result is negative -> we won't call in that case
+  return trimLeadingZeros(a.join(''));
+}
+
+// add n zeros to the end by returning count (do not create huge strings if we will stream)
+function estimateResultLength(mantissaDigits, shiftStr){
+  // shiftStr might be negative like "-123". We need to compute length = 
+  // if shift >=0 -> len = mantissaDigits.length + shift
+  // if shift <0 -> if (-shift) >= mantissaDigits.length -> len = 2 + ((-shift) - mantissaDigits.length) + mantissaDigits.length
+  //    that's "0." + zeros + mantissaDigits -> length = 2 + (-shift)
+  // else -> decimal point inserted inside mantissa -> length = mantissaDigits.length + 1
+  let shiftNeg = shiftStr.startsWith('-');
+  if (!shiftNeg){
+    // shift >= 0
+    // shift may be too big to convert to number; but length = mantissa + shift
+    // if shiftStr has <=7 digits convert safely
+    if (shiftStr.length <= 7){
+      return mantissaDigits.length + Number(shiftStr);
+    } else {
+      // huge: return very large number beyond STREAM_LIMIT
+      return Number.MAX_SAFE_INTEGER;
+    }
+  } else {
+    // negative
+    let pos = shiftStr.slice(1); // absolute
+    if (pos.length <= 7){
+      let abs = Number(pos);
+      if (abs >= mantissaDigits.length) return 2 + abs; // "0." + zeros + mantissa
+      return mantissaDigits.length + 1; // insert decimal inside
+    } else {
+      // definitely huge -> length > STREAM_LIMIT
+      return Number.MAX_SAFE_INTEGER;
+    }
+  }
+}
+
+/* ==========================
+   Parser and converter (string-only)
+   ========================== */
+
+function parseScientific(input){
+  const s = input.trim();
+  // regex: sign, mantissa (digits with optional point), optional exponent
+  const re = /^\s*([+-]?)((?:\d+\.?\d*)|(?:\.\d+))(?:[eE]([+-]?\d+))?\s*$/;
+  const m = re.exec(s);
+  if(!m) return { ok:false, error:"Formato no válido. Usa ejemplos como 2e10, -1.23E-5, 123.45" };
+  const sign = m[1] === "-" ? "-" : "";
+  const mantissaRaw = m[2];
+  let exponentStr = m[3] || "0";
+  // Normalize exponent (remove leading +)
+  if (exponentStr.startsWith("+")) exponentStr = exponentStr.slice(1);
+  // split mantissa into parts
+  let [intPart, fracPart] = mantissaRaw.split('.');
+  if (fracPart === undefined) fracPart = "";
+  if (intPart === undefined) intPart = "";
+  // if mantissa like ".123" then intPart = "" -> treat as "0"
+  if (intPart === "") intPart = "0";
+  // Remove leading zeros from intPart but keep them in mantissaDigits logic below
+  // create mantissaDigits: concat intPart + fracPart (but strip leading zeros but keep single zero if all zeros)
+  let mantissaDigits = (intPart + fracPart).replace(/^0+/, '');
+  if (mantissaDigits === "") mantissaDigits = "0";
+  const fracLen = fracPart.length;
+  return { ok:true, sign, mantissaDigits, fracLen, exponentStr };
+}
+
+function computeShift(exponentStr, fracLen){
+  // shift = exponent - fracLen
+  // exponentStr can be negative like "-123"
+  // We'll compute shift as string (possibly negative)
+  // Convert fracLen to string and subtract via BigInt if possible, else do string arithmetic
+  try {
+    // try BigInt (works for large integers)
+    const exp = BigInt(exponentStr);
+    const shift = exp - BigInt(fracLen);
+    return shift.toString();
+  } catch(e){
+    // fallback: exponentStr is huge but BigInt failed (rare). Use string ops:
+    // If exponentStr starts with '-', then shift = - (abs(exponent)+fracLen)
+    if (exponentStr.startsWith('-')){
+      // absExp + fracLen then negative
+      // add fracLen to absExp (string add)
+      let absExp = exponentStr.slice(1);
+      let sum = addSmallToBigIntStr(absExp, fracLen);
+      return "-" + sum;
+    } else {
+      // exponent positive, subtract fracLen possibly negative
+      // if exponentStr length small enough convert; but in fallback assume exponent >> fracLen
+      // so shift = exponentStr - fracLen
+      if (exponentStr.length <= 20){
+        return (BigInt(exponentStr) - BigInt(fracLen)).toString();
+      } else {
+        // assume exponent >> fracLen
+        // compute subtract small:
+        return bigIntStrSubtractSmall(exponentStr, fracLen); // returns trimmed string (non-negative)
+      }
+    }
+  }
+}
+
+function addSmallToBigIntStr(aStr, small){
+  // returns string of aStr + small (small is non-negative integer)
+  let carry = small;
+  let res = [];
+  for (let i = aStr.length -1; i>=0; i--){
+    const sum = Number(aStr[i]) + (carry % 10);
+    carry = Math.floor(carry/10);
+    if (sum >= 10){
+      res.push(sum - 10);
+      carry += 1;
+    } else {
+      res.push(sum);
+    }
+  }
+  while(carry>0){
+    res.push(carry%10);
+    carry = Math.floor(carry/10);
+  }
+  return res.reverse().join('').replace(/^0+/, '') || "0";
+}
+
+function buildResultAsString(sign, mantissaDigits, shiftStr){
+  // shiftStr: string (possibly "-123")
+  // returns full string (may be very large)
+  // assumes caller confirmed result length is manageable
+  if (mantissaDigits === "0") return "0";
+  if (shiftStr.startsWith('-')){
+    // negative shift -> decimal number < 1 or decimal point inserted
+    const absStr = shiftStr.slice(1);
+    // if abs >= mantissaDigits.length -> "0." + zeros + mantissaDigits
+    if (bigIntStrCompare(absStr, String(mantissaDigits.length)) >= 0){
+      // zeros needed = abs - mantissaLength
+      let zerosNeeded;
+      try {
+        zerosNeeded = Number(BigInt(absStr) - BigInt(mantissaDigits.length));
+      } catch(e){
+        // too big (shouldn't happen because caller checks)
+        throw new Error("Resultado demasiado grande para construir en memoria.");
+      }
+      return sign + "0." + "0".repeat(zerosNeeded) + mantissaDigits;
+    } else {
+      // insert decimal point inside mantissaDigits
+      let abs = Number(absStr); // safe because abs < mantissaLen here
+      const insertPos = mantissaDigits.length - abs;
+      return sign + mantissaDigits.slice(0, insertPos) + "." + mantissaDigits.slice(insertPos);
+    }
+  } else {
+    // non-negative shift: append zeros
+    let zerosToAppend;
+    try {
+      zerosToAppend = Number(shiftStr);
+    } catch(e){
+      throw new Error("Exponente demasiado grande para construir en memoria.");
+    }
+    return sign + mantissaDigits + "0".repeat(zerosToAppend);
+  }
+}
+
+/* ==========================
+   UI & main logic
+   ========================== */
+
+const inputEl = document.getElementById('input');
+const outputEl = document.getElementById('output');
+const metaEl = document.getElementById('meta');
+const warningEl = document.getElementById('warning');
+const convertBtn = document.getElementById('convertBtn');
+const previewBtn = document.getElementById('previewBtn');
+const downloadBtn = document.getElementById('downloadBtn');
+const copyBtn = document.getElementById('copyBtn');
+const clearBtn = document.getElementById('clearBtn');
+
+function setMeta(txt){ metaEl.textContent = txt;}
+function setWarning(txt){ warningEl.style.display = txt ? 'block' : 'none'; warningEl.textContent = txt || ''; }
+
+async function handleConvert(showPreviewOnly=false){
+  setWarning('');
+  outputEl.value = '';
+  setMeta('');
+  const raw = inputEl.value.trim();
+  if (!raw){ setWarning("Introduce un número."); return; }
+  const parsed = parseScientific(raw);
+  if (!parsed.ok){ setWarning(parsed.error); return; }
+  const {sign, mantissaDigits, fracLen, exponentStr} = parsed;
+  const shiftStr = computeShift(exponentStr, fracLen);
+
+  const estimatedLen = estimateResultLength(mantissaDigits, shiftStr);
+  if (estimatedLen === Number.MAX_SAFE_INTEGER || estimatedLen > STREAM_LIMIT){
+    setWarning(`Resultado estimado de ${estimatedLen === Number.MAX_SAFE_INTEGER ? '>>' : ''} caracteres — demasiado grande para generarlo en este navegador (límite ${STREAM_LIMIT.toLocaleString()} chars). Usa un servidor o reduce el exponente.`);
+    setMeta(`Mantisa: ${mantissaDigits.length} dígitos. Exponent (raw): ${exponentStr}. Shift: ${shiftStr}.`);
+    return;
+  }
+
+  // If small, build string and show/copy/download
+  if (estimatedLen <= PREVIEW_LIMIT || showPreviewOnly){
+    try {
+      const full = buildResultAsString(sign, mantissaDigits, shiftStr);
+      outputEl.value = full;
+      setMeta(`Longitud: ${full.length.toLocaleString()} caracteres. Puedes copiar o descargar.`);
+    } catch(e){
+      setWarning("No se pudo construir el resultado en memoria: " + e.message);
+    }
+    return;
+  }
+
+  // If here, estimatedLen <= STREAM_LIMIT but > PREVIEW_LIMIT -> we will attempt streaming to file if user requested download,
+  // or show short preview and offer download.
+  const preview = (() => {
+    try {
+      return buildResultAsString(sign, mantissaDigits, shiftStr).slice(0, PREVIEW_LIMIT);
+    } catch(e){
+      // if building full string fails, construct a small preview without all zeros:
+      // Build prefix up to first 1k and suffix last 1k if integer big
+      let prefix = mantissaDigits.slice(0, 500);
+      let suffix = mantissaDigits.slice(-500);
+      return (prefix ? prefix : '') + '...[preview truncated]...' + (suffix ? suffix : '');
+    }
+  })();
+
+  outputEl.value = preview;
+  setMeta(`Resultado largo: ${estimatedLen.toLocaleString()} caracteres. Mostrando preview (${PREVIEW_LIMIT.toLocaleString()} chars). Usa "Convertir y descargar .txt" para generar archivo (si tu navegador lo permite).`);
+}
+
+// Convert & show preview
+convertBtn.addEventListener('click', ()=> handleConvert(true));
+previewBtn.addEventListener('click', ()=> handleConvert(false));
+
+// Copy result (only if small enough)
+copyBtn.addEventListener('click', async ()=>{
+  const txt = outputEl.value;
+  if (!txt) { setWarning("No hay resultado para copiar."); return; }
+  if (txt.length > PREVIEW_LIMIT + 10){ setWarning("El resultado es demasiado grande para copiar al portapapeles desde la página. Mejor descarga el archivo."); return; }
+  try {
+    await navigator.clipboard.writeText(txt);
+    setMeta("Copiado al portapapeles.");
+  } catch(e){
+    // fallback
+    outputEl.select();
+    document.execCommand('copy');
+    setMeta("Copiado (fallback).");
+  }
+});
+
+// Clear
+clearBtn.addEventListener('click', ()=>{
+  inputEl.value = "";
+  outputEl.value = "";
+  setMeta('');
+  setWarning('');
+});
+
+// Download (streaming if needed)
+downloadBtn.addEventListener('click', async ()=>{
+  setWarning('');
+  setMeta('');
+  const raw = inputEl.value.trim();
+  if (!raw){ setWarning("Introduce un número para descargar."); return; }
+  const parsed = parseScientific(raw);
+  if (!parsed.ok){ setWarning(parsed.error); return; }
+  const {sign, mantissaDigits, fracLen, exponentStr} = parsed;
+  const shiftStr = computeShift(exponentStr, fracLen);
+  const estimatedLen = estimateResultLength(mantissaDigits, shiftStr);
+
+  if (estimatedLen === Number.MAX_SAFE_INTEGER || estimatedLen > STREAM_LIMIT){
+    setWarning(`Resultado estimado demasiado grande (${estimatedLen === Number.MAX_SAFE_INTEGER ? '>>' : estimatedLen}). No puedo generarlo aquí. Reduce el exponente o usa una solución de servidor/CLI para producir archivos tan enormes.`);
+    return;
+  }
+
+  // If small enough to build in memory, build and download as Blob
+  if (estimatedLen <= PREVIEW_LIMIT){
+    try{
+      const full = buildResultAsString(sign, mantissaDigits, shiftStr);
+      const blob = new Blob([full], {type: 'text/plain'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'numero.txt';
+      a.click();
+      URL.revokeObjectURL(url);
+      setMeta(`Archivo creado. Longitud: ${full.length.toLocaleString()} chars.`);
+    } catch(e){
+      setWarning("Error al construir el archivo en memoria: " + e.message);
+    }
+    return;
+  }
+
+  // For larger but streamable results: use File System Access API if available
+  if (window.showSaveFilePicker){
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: 'numero.txt',
+        types: [{ description: 'Texto', accept: {'text/plain': ['.txt'] } }]
+      });
+      const writable = await handle.createWritable();
+
+      // Write sign if negative
+      if (sign === "-") await writable.write(sign);
+
+      if (shiftStr.startsWith('-')){
+        // negative shift -> decimal number
+        const absStr = shiftStr.slice(1);
+        const absBig = BigInt(absStr); // safe because we ensured estimatedLen <= STREAM_LIMIT
+        if (absBig >= BigInt(mantissaDigits.length)){
+          // format: 0.[zeros]mantissaDigits
+          await writable.write("0.");
+          const zerosNeeded = Number(absBig - BigInt(mantissaDigits.length)); // safe
+          // write zeros in chunks
+          let fullChunks = Math.floor(zerosNeeded / ZERO_CHUNK.length);
+          let rem = zerosNeeded % ZERO_CHUNK.length;
+          for (let i=0;i<fullChunks;i++) await writable.write(ZERO_CHUNK);
+          if (rem>0) await writable.write("0".repeat(rem));
+          await writable.write(mantissaDigits);
+        } else {
+          // insert decimal point inside mantissaDigits
+          const absNum = Number(absBig); // safe here
+          const insertPos = mantissaDigits.length - absNum;
+          await writable.write(mantissaDigits.slice(0, insertPos));
+          await writable.write(".");
+          await writable.write(mantissaDigits.slice(insertPos));
+        }
+      } else {
+        // non-negative shift -> mantissaDigits + zeros
+        await writable.write(mantissaDigits);
+        const zerosNeeded = Number(BigInt(shiftStr)); // safe because estimatedLen <= STREAM_LIMIT
+        let fullChunks = Math.floor(zerosNeeded / ZERO_CHUNK.length);
+        let rem = zerosNeeded % ZERO_CHUNK.length;
+        for (let i=0;i<fullChunks;i++) await writable.write(ZERO_CHUNK);
+        if (rem>0) await writable.write("0".repeat(rem));
+      }
+
+      await writable.close();
+      setMeta(`Archivo escrito: aprox ${estimatedLen.toLocaleString()} caracteres. ¡Completado!`);
+    } catch(err){
+      console.error(err);
+      setWarning("Error al escribir el archivo con File System Access API: " + (err.message || err));
+    }
+    return;
+  }
+
+  // Fallback: try to create Blob in chunks (will use memory)
+  try {
+    // build in reasonable chunks: mantissa + zeros in slices
+    const parts = [];
+    parts.push(sign);
+    parts.push(mantissaDigits);
+    // zeros
+    let totalZeros;
+    if (shiftStr.startsWith('-')) {
+      const absStr = shiftStr.slice(1);
+      const absBig = BigInt(absStr);
+      if (absBig >= BigInt(mantissaDigits.length)){
+        // total length = 2 + absBig -> zeros = absBig - mantissaDigits.length
+        totalZeros = Number(absBig - BigInt(mantissaDigits.length));
+        parts[0] = sign + "0.";
+      } else {
+        // insert decimal inside (unlikely in this path)
+        const absNum = Number(absBig);
+        const insertPos = mantissaDigits.length - absNum;
+        parts.length = 0;
+        parts.push(sign + mantissaDigits.slice(0, insertPos) + "." + mantissaDigits.slice(insertPos));
+        totalZeros = 0;
+      }
+    } else {
+      totalZeros = Number(BigInt(shiftStr));
+    }
+
+    // if zeros too many even for fallback, bail
+    if (totalZeros > STREAM_LIMIT){
+      setWarning("Resultado aún demasiado grande para fallback Blob method. Detente o usa un navegador con File System Access API.");
+      return;
+    }
+
+    // append zeros in moderate chunks to parts
+    const chunk = "0".repeat(1_000_000);
+    let full = Math.floor(totalZeros / chunk.length);
+    let rem = totalZeros % chunk.length;
+    for (let i=0;i<full;i++) parts.push(chunk);
+    if (rem>0) parts.push("0".repeat(rem));
+
+    // build blob
+    const blob = new Blob(parts, {type:'text/plain'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'numero.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+    setMeta(`Archivo .txt creado (fallback). Tamaño ~ ${estimatedLen.toLocaleString()} chars.`);
+  } catch(e){
+    setWarning("No se pudo crear el archivo (memoria insuficiente o navegador limitado). Error: " + e.message);
+  }
+});
+
+</script>
+</body>
+</html>
